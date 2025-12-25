@@ -64,6 +64,6 @@ You need:
 - **WhoisXML API key**
 - **OpenRouter API key**
 
-## Resutl 
+## Result 
 
 ![Gmail_inbox](/images/Gmail_Inbox.png)
