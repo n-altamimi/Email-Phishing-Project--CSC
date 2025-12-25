@@ -1,0 +1,988 @@
+{
+  "name": "email_phishing_agent",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyX",
+              "value": 10,
+              "unit": "minutes"
+            }
+          ]
+        },
+        "simple": false,
+        "filters": {
+          "includeSpamTrash": true
+        },
+        "options": {
+          "downloadAttachments": true
+        }
+      },
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -768,
+        16
+      ],
+      "id": "41780078-5b48-42cc-83e6-c13b934366f2",
+      "name": "Gmail Trigger",
+      "alwaysOutputData": false,
+      "executeOnce": false,
+      "retryOnFail": false,
+      "notesInFlow": false,
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "qeDsi3Z1zvzdRh5Y",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// n8n v2 Extractor (NO arrays in return, NO $input.first(), supports binary)\n\n// Base email object\nconst item = $input.item;\nconst inputRaw = item.json;\n\n// Binary attachments\nconst binary = item.binary || {};\n\n// Safe getter\nfunction get(obj, key) {\n  try { return obj[key]; } catch (e) { return undefined; }\n}\n\n// Gmail basic fields\nconst gmailMessageId = get(inputRaw, 'id') || '';\nconst subject = get(inputRaw, 'subject') || '';\n\n// \"From\"\nlet from = '';\nconst fromField = get(inputRaw, 'from');\nif (fromField?.value?.[0]) {\n  from = fromField.value[0].address || '';\n} else if (fromField?.text) {\n  from = fromField.text;\n}\n\n// Reply-To\nlet replyTo = from;\nconst replyToField = get(inputRaw, 'reply-to') || get(inputRaw, 'replyTo');\nif (replyToField?.value?.[0]) {\n  replyTo = replyToField.value[0].address || from;\n}\n\n// Authentication results\nconst headers = get(inputRaw, 'headers') || {};\nconst authResults =\n  get(inputRaw, 'authentication-results') ||\n  headers['authentication-results'] ||\n  '';\n\nconst spf_status = /spf=(\\w+)/i.exec(authResults)?.[1] || 'unknown';\nconst dkim_status = /dkim=(\\w+)/i.exec(authResults)?.[1] || 'unknown';\nconst dmarc_status = /dmarc=(\\w+)/i.exec(authResults)?.[1] || 'unknown';\n\n// Extract mail server IP\nconst received = get(inputRaw, 'received') || headers['received'] || '';\nconst ipMatch = /\\[(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})\\]/.exec(received);\nconst mailServerIp = ipMatch ? ipMatch[1] : '';\n\n// Body\nlet bodyText = inputRaw.text || '';\nif (!bodyText && inputRaw.textAsHtml) {\n  bodyText = String(inputRaw.textAsHtml).replace(/<[^>]*>/g, '');\n}\n\n// URL + domain extraction\nconst combinedContent = `${inputRaw.html || ''} ${inputRaw.text || ''}`;\n\nconst urlRegex = /https?:\\/\\/[^\\s<>\"')]+/gi;\nconst urls = [...new Set(combinedContent.match(urlRegex) || [])];\n\n// Extract domains\nconst domains = [];\nconst domainRegex = /https?:\\/\\/([a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})/gi;\nlet m;\nwhile ((m = domainRegex.exec(combinedContent))) {\n  domains.push(m[1].toLowerCase());\n}\n\n// Extract attachment metadata\nconst attachments = Object.entries(binary).map(([key, file]) => ({\n  id: key,\n  fileName: file.fileName || null,\n  mimeType: file.mimeType || null,\n  fileSize: file.fileSize || null\n}));\n\n// Final output\nreturn {\n  json: {\n    gmailMessageId,\n    subject,\n    from,\n    replyTo,\n    spf_status,\n    dkim_status,\n    dmarc_status,\n    mailServerIp,\n    bodyText,\n    urls,\n    domains,\n    attachments\n  },\n  binary  // <-- THIS IS ALLOWED IN n8n v2 (Run Once mode)\n};\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -528,
+        16
+      ],
+      "id": "f35feb10-060a-44b2-8505-4561d1dbcc01",
+      "name": "Extractor",
+      "alwaysOutputData": false
+    },
+    {
+      "parameters": {
+        "url": "https://api.abuseipdb.com/api/v2/check",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "=ipAddress",
+              "value": "={{ $json.mailServerIp }}"
+            },
+            {
+              "name": "maxAgeInDays",
+              "value": "90"
+            },
+            {
+              "name": "verbose",
+              "value": "true"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        32,
+        -80
+      ],
+      "id": "ab63f08a-5e87-4c92-a45a-4539e6f104e7",
+      "name": "IPabuseDB",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "WBSq2gXgVzNnU4zt",
+          "name": "Abusu_DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=Analyze this email for phishing:\n\nId: {{ $('Combiner').item.json.email.gmailMessageId }}\nFrom: {{ $('Combiner').item.json.email.from }}\nreplyTo: {{ $('Combiner').item.json.email.replyTo }}\nSubject: {{ $('Combiner').item.json.email.subject }}\nBody: {{ $('Combiner').item.json.email.bodyText }}\n\nSPF_status: {{ $('Combiner').item.json.email.spf_status }}\ndkim_status: {{ $('Combiner').item.json.email.dkim_status }}\ndmarc_status: {{ $('Combiner').item.json.email.dmarc_status }}\n\nURLs: {{ $('Combiner').item.json.email.urls }}\nDomains: {{ $('Combiner').item.json.email.domains }}\n\nMailserver AbuseIPDB score: {{ $('Combiner').item.json.abuseIp.abuseConfidenceScore }}\nisTor: {{ $('Combiner').item.json.abuseIp.isTor }}\n\nVirusTotal attachment results:\n{{ $('Combiner').item.json.virustotal }}\n\nWHOIS domain age results:\n{{ $('Combiner').item.json.whois }}\n\nReturn ONLY JSON Do not add any extra text, explanations, or markdown.\n",
+        "options": {
+          "systemMessage": "You are an expert phishing email detector. Analyze emails based on their content AND all provided security intelligence:\n- SPF / DKIM / DMARC\n- IP reputation (AbuseIPDB)\n- Attachment hashes and VirusTotal results\n- URL domains and WHOIS domain age\n- Email body content, tone, and intent\n\nYour job:\n1) Decide if the email is phishing or not.\n2) If it is phishing, assign exactly ONE phishing label that best describes the main tactic used.\n\nThe ONLY allowed labels are:\n- \"PHISHING_urgency\"          // time pressure, “act now”, “immediately”, “last chance”\n- \"PHISHING_impersonation\"    // pretending to be a known person, brand, bank, IT, etc.\n- \"PHISHING_greed\"            // money, rewards, prizes, refunds, crypto, get‑rich‑quick\n- \"PHISHING\"                  // phishing, but none of the above clearly applies\n\nRules:\n- If the email is NOT phishing:\n  \"is_phishing\": false\n  \"labels\": []\n\n- If the email IS phishing:\n  \"is_phishing\": true\n  \"labels\": must be an array with EXACTLY ONE of the four labels above.\n\nNever invent new labels.\nNever return more than one label.\nNever output markdown or text outside the JSON.\n\nOutput ONLY valid JSON in exactly this format:\n{\n  \"is_phishing\": true/false,\n  \"labels\": [\"PHISHING_urgency\" | \"PHISHING_impersonation\" | \"PHISHING_greed\" | \"PHISHING\" or empty array if not phishing]\n}\n"
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3,
+      "position": [
+        1072,
+        0
+      ],
+      "id": "a92afec2-1356-4b7b-b827-ef050a6248f4",
+      "name": "AI Agent"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "43121509-8569-43c5-85a6-06ad5d422888",
+              "leftValue": "={{ $json.mailServerIp }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -304,
+        16
+      ],
+      "id": "fc4c5540-6d38-45ac-a76d-dae8155f7ca9",
+      "name": "ip_exist?"
+    },
+    {
+      "parameters": {
+        "model": "openai/gpt-oss-120b:free",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        1072,
+        224
+      ],
+      "id": "aa3e919e-6f9a-4815-8655-8be042cfb5e9",
+      "name": "OpenRouter Chat Model",
+      "credentials": {
+        "openRouterApi": {
+          "id": "LrYx2cd6HSf3goF2",
+          "name": "OpenRouter account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get the raw text output from AI Agent\nconst rawOutput = $input.first().json[\"output\"];  // Common field name in AI Agent\n\nlet parsed;\n\ntry {\n  // Trim whitespace and parse directly\n  parsed = JSON.parse(rawOutput.trim());\n} catch (e) {\n  // Fallback: extract JSON if wrapped in markdown or has extra text\n  const jsonMatch = rawOutput.match(/\\{[\\s\\S]*\\}/);\n  if (jsonMatch) {\n    parsed = JSON.parse(jsonMatch[0]);\n  } else {\n    parsed = { error: \"Failed to parse JSON\", raw: rawOutput };\n  }\n}\n\n// Output clean fields\nreturn [{\n  json: {\n    is_phishing: parsed.is_phishing || false,\n    labels: parsed.labels || []\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        -80
+      ],
+      "id": "5169831a-0f02-47c2-a21e-cf1cebdc72a1",
+      "name": "Parse LLM output"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "6a3fae8e-79a5-4a66-909b-a6a1fcea0769",
+              "leftValue": "={{ $json.is_phishing }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        1504,
+        -80
+      ],
+      "id": "a452059a-6474-4446-b0cc-9258280df871",
+      "name": "If_phishing"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1664,
+        208
+      ],
+      "id": "3ce31717-7823-4e6d-a880-f37ba4bcdcdc",
+      "name": "No Operation, do nothing"
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.labels[0] }}",
+                    "rightValue": "=PHISHING_impersonation",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "080f3489-74e0-44a4-a024-e1042e1cad4a"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "impersonation"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "49b9bc4f-3b10-4b3d-afcc-fe7519c49734",
+                    "leftValue": "={{ $json.labels[0] }}",
+                    "rightValue": "PHISHING_urgency",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "urgency"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "f5078c6c-7ee1-40ce-bcea-01629601c27f",
+                    "leftValue": "={{ $json.labels[0] }}",
+                    "rightValue": "PHISHING_greed",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals",
+                      "name": "filter.operator.equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "greed"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "id": "9a61f088-34a0-4901-a842-09aa9e31f9e1",
+                    "leftValue": "={{ $json.labels[0] }}",
+                    "rightValue": "PHISHING",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "General Phishing "
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        1680,
+        -352
+      ],
+      "id": "684c00d7-dab2-4cbf-a5c6-7a7428dd2146",
+      "name": "Switch"
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Gmail Trigger').item.json.id }}",
+        "labelIds": [
+          "Label_4437520213553696698"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2144,
+        -560
+      ],
+      "id": "6df95188-f884-4ae0-aa9d-abe7fc05e450",
+      "name": "impersonation",
+      "webhookId": "4652fd72-e9c5-44d3-afb0-37e5c339cd19",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "qeDsi3Z1zvzdRh5Y",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Gmail Trigger').item.json.id }}",
+        "labelIds": [
+          "Label_4437520213553696698"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2144,
+        -400
+      ],
+      "id": "9200051d-a13c-4707-8fae-b658eab911ef",
+      "name": "urgency",
+      "webhookId": "bddf7e82-9bce-4ac2-8060-8410a1823904",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "qeDsi3Z1zvzdRh5Y",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Gmail Trigger').item.json.id }}",
+        "labelIds": [
+          "Label_7151324433618247482"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2144,
+        -224
+      ],
+      "id": "e1ea19cf-205f-4015-8955-be13ca0c5396",
+      "name": "greed",
+      "webhookId": "bddf7e82-9bce-4ac2-8060-8410a1823904",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "qeDsi3Z1zvzdRh5Y",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "addLabels",
+        "messageId": "={{ $('Gmail Trigger').item.json.id }}",
+        "labelIds": [
+          "Label_3737024610588757254"
+        ]
+      },
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        2144,
+        -48
+      ],
+      "id": "cf162be5-8ed9-43c8-97e4-4179940ef51c",
+      "name": "general Phishing",
+      "webhookId": "bddf7e82-9bce-4ac2-8060-8410a1823904",
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "qeDsi3Z1zvzdRh5Y",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "2ef43328-dcb7-4964-b09c-8195cc4b5ef7",
+              "leftValue": "={{ $json.attachments }}",
+              "rightValue": "",
+              "operator": {
+                "type": "array",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -320,
+        -288
+      ],
+      "id": "68f0064e-268d-4444-ab9a-85e8eefd3141",
+      "name": "Attachment_exist?"
+    },
+    {
+      "parameters": {
+        "type": "SHA256",
+        "binaryData": true,
+        "binaryPropertyName": "=attachment_0"
+      },
+      "type": "n8n-nodes-base.crypto",
+      "typeVersion": 1,
+      "position": [
+        -128,
+        -416
+      ],
+      "id": "380221c9-9fa7-451f-ac0b-5488997140e4",
+      "name": "Hashing"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "e52569c9-5e5f-466f-9438-a4018e9ed09b",
+              "leftValue": "={{ $json.domains }}",
+              "rightValue": "",
+              "operator": {
+                "type": "array",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        -304,
+        304
+      ],
+      "id": "3b9c53c7-ccb9-46dd-9bcd-ea0c3f5b1ec3",
+      "name": "Domain_exist?"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Get domains array or fallback to empty\nconst domains = $json.domains || [];\n\n// Remove duplicates\nconst uniqueDomains = Array.from(new Set(domains));\n\n// Return one item per unique domain\nreturn uniqueDomains.map(domain => ({\n  json: {\n    domain: domain\n  }\n}));\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -96,
+        288
+      ],
+      "id": "fb30d9f9-1105-45c3-836a-89e5ae645679",
+      "name": "Domain_expander",
+      "alwaysOutputData": false
+    },
+    {
+      "parameters": {
+        "jsCode": "// Universal WHOIS parser for any TLD (.com, .net, .org, .sa, etc.)\n\nconst data = $json;\n\n// Try all possible WHOIS data locations\nconst whois =\n  data.WhoisRecord ||\n  data.registryData ||\n  data.audit ||\n  data || {};\n\n// DOMAIN\nconst domain =\n  whois.domainName ||\n  data.domain ||\n  null;\n\n// CREATED DATE (for .com/.net)\nlet created =\n  (data.WhoisRecord && data.WhoisRecord.createdDate) ||\n  (data.WhoisRecord && data.WhoisRecord.registryData && data.WhoisRecord.registryData.createdDate) ||\n  null;\n\n// For .sa domains → they DO NOT provide createdDate\n// The only available timestamp is audit.createdDate (not reliable as real creation date)\n// Use it ONLY as fallback\nif (!created) {\n  if (data.audit && data.audit.createdDate) {\n    created = data.audit.createdDate;   // fallback\n  }\n}\n\n// UPDATED DATE\nlet updated =\n  (data.WhoisRecord && data.WhoisRecord.updatedDate) ||\n  (data.WhoisRecord && data.WhoisRecord.registryData && data.WhoisRecord.registryData.updatedDate) ||\n  (data.audit && data.audit.updatedDate) ||\n  null;\n\n// EXPIRES DATE (not available in .sa)\nlet expires =\n  (data.WhoisRecord && data.WhoisRecord.expiresDate) ||\n  (data.WhoisRecord && data.WhoisRecord.registryData && data.WhoisRecord.registryData.expiresDate) ||\n  null;\n\n// REGISTRAR\nlet registrar =\n  (data.WhoisRecord && data.WhoisRecord.registrarName) ||\n  (data.WhoisRecord && data.WhoisRecord.registryData && data.WhoisRecord.registryData.registrarName) ||\n  null;\n\n// REGISTRANT COUNTRY\nlet registrantCountry =\n  (data.WhoisRecord && data.WhoisRecord.registrant && data.WhoisRecord.registrant.country) ||\n  (data.WhoisRecord &&\n    data.WhoisRecord.registryData &&\n    data.WhoisRecord.registryData.registrant &&\n    data.WhoisRecord.registryData.registrant.country) ||\n  null;\n\n// Compute ageDays safely\nlet ageDays = null;\nlet is_new_domain = null;\n\nif (created) {\n  const createdDate = new Date(created);\n  const now = new Date();\n  const diff = now - createdDate;\n\n  if (!isNaN(diff)) {\n    ageDays = Math.floor(diff / (1000 * 60 * 60 * 24));\n    is_new_domain = ageDays <= 45;\n  }\n}\n\nreturn {\n  json: {\n    domain,\n    createdDate: created,\n    updatedDate: updated,\n    expiresDate: expires,\n    registrar,\n    registrantCountry,\n    ageDays,\n    is_new_domain\n  }\n};\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        240
+      ],
+      "id": "9b6966bd-e832-4346-96b9-9c06aea85559",
+      "name": "Whois_Parser"
+    },
+    {
+      "parameters": {
+        "url": "=https://www.virustotal.com/api/v3/files/275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        48,
+        -416
+      ],
+      "id": "30d11984-7a6d-4928-a594-2aff38fe45ff",
+      "name": "Virus_Total",
+      "alwaysOutputData": false,
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "W0xF4EUI2vS4BG16",
+          "name": "VirusTotal"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "url": "https://www.whoisxmlapi.com/whoisserver/WhoisService",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "domainName",
+              "value": "=https://www.ldoceonline.com"
+            },
+            {
+              "name": "outputFormat",
+              "value": "JSON"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.3,
+      "position": [
+        80,
+        288
+      ],
+      "id": "ed0cf812-d8c7-4020-a127-51da2e162c2e",
+      "name": "Whois",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "nvtmZVBbLojQ9egS",
+          "name": "Whois"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 3
+          },
+          "conditions": [
+            {
+              "id": "b3caa7e3-92ac-4659-9185-49220c4dfcc5",
+              "leftValue": "={{ $json.data }}",
+              "rightValue": "",
+              "operator": {
+                "type": "object",
+                "operation": "exists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.3,
+      "position": [
+        208,
+        -416
+      ],
+      "id": "37f4338b-db31-48af-8f76-2a5e7b5e9238",
+      "name": "VirusTotal_Found"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        256,
+        0
+      ],
+      "id": "875a5b9c-0792-4e99-a446-632f953df229",
+      "name": "Merge"
+    },
+    {
+      "parameters": {
+        "jsCode": "const j = $json;\n\nreturn {\n  json: {\n    email: {\n      gmailMessageId: j.gmailMessageId,\n      subject: j.subject,\n      from: j.from,\n      replyTo: j.replyTo,\n      spf_status: j.spf_status,\n      dkim_status: j.dkim_status,\n      dmarc_status: j.dmarc_status,\n      mailServerIp: j.mailServerIp,\n      bodyText: j.bodyText,\n      urls: j.urls || [],\n      domains: j.domains || []\n    },\n    abuseIp: j.abuseIp || null,          // from IP Pack\n    virustotal: j.virustotal || [],      // from VT Aggregator\n    whois: j.whois || []                 // from WHOIS Aggregator\n  }\n};\n"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        912,
+        0
+      ],
+      "id": "36abed0a-c382-4ebd-867d-b7ea8d6c3842",
+      "name": "Combiner"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        432,
+        16
+      ],
+      "id": "e43473e5-081a-428a-b2a8-434ec8ee4adf",
+      "name": "Merge1"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [
+        672,
+        0
+      ],
+      "id": "8e0b4b32-b910-4815-b09c-7caa8a2621e5",
+      "name": "Merge2"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extractor",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extractor": {
+      "main": [
+        [
+          {
+            "node": "ip_exist?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Attachment_exist?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Domain_exist?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "IPabuseDB": {
+      "main": [
+        [
+          {
+            "node": "Merge",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "ip_exist?": {
+      "main": [
+        [
+          {
+            "node": "IPabuseDB",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "OpenRouter Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Agent": {
+      "main": [
+        [
+          {
+            "node": "Parse LLM output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse LLM output": {
+      "main": [
+        [
+          {
+            "node": "If_phishing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If_phishing": {
+      "main": [
+        [
+          {
+            "node": "Switch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Operation, do nothing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Switch": {
+      "main": [
+        [
+          {
+            "node": "impersonation",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "urgency",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "greed",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "general Phishing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "impersonation": {
+      "main": [
+        []
+      ]
+    },
+    "Attachment_exist?": {
+      "main": [
+        [
+          {
+            "node": "Hashing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Hashing": {
+      "main": [
+        []
+      ]
+    },
+    "Domain_exist?": {
+      "main": [
+        [
+          {
+            "node": "Domain_expander",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Domain_expander": {
+      "main": [
+        [
+          {
+            "node": "Whois",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Whois_Parser": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Virus_Total": {
+      "main": [
+        [
+          {
+            "node": "VirusTotal_Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Whois": {
+      "main": [
+        [
+          {
+            "node": "Whois_Parser",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "VirusTotal_Found": {
+      "main": [
+        [
+          {
+            "node": "Merge2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge": {
+      "main": [
+        [
+          {
+            "node": "Merge1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combiner": {
+      "main": [
+        [
+          {
+            "node": "AI Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge1": {
+      "main": [
+        [
+          {
+            "node": "Merge2",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Merge2": {
+      "main": [
+        [
+          {
+            "node": "Combiner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timeSavedMode": "fixed",
+    "timezone": "Asia/Bahrain",
+    "callerPolicy": "workflowsFromSameOwner",
+    "executionTimeout": -1,
+    "availableInMCP": false
+  },
+  "versionId": "14ba7797-3430-4a10-b1be-eae3b5c62632",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "cd42924c717a85f7af682600b2bcb32315ae362fe9191106ea8981623c2cc63a"
+  },
+  "id": "PTn2vpNbwxg4XDfQ",
+  "tags": []
+}
